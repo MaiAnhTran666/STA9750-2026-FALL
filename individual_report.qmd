@@ -1,0 +1,601 @@
+---
+title: "Does It Matter Who Steps Onto the Field? Team vs. Individual Sports in Kalshi Prediction Markets"
+subtitle: "STA 9750 Final Individual Report · Team *Beat the Odds* · Specific Question 2"
+author: "Mai Anh Tran"
+date: last-modified
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    code-fold: true
+    code-summary: "Show the code"
+    code-tools: true
+    number-sections: true
+    fig-width: 8
+    fig-height: 4.8
+    theme: cosmo
+execute:
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+#| code-summary: "Setup: packages, constants, and helpers"
+
+# Install any missing packages, then load them
+required_packages <- c("tidyverse", "scales", "gt", "patchwork")
+missing_packages <- setdiff(required_packages, rownames(installed.packages()))
+if (length(missing_packages) > 0) install.packages(missing_packages, repos = "https://cloud.r-project.org")
+
+suppressPackageStartupMessages({
+  library(tidyverse)
+  library(scales)
+  library(gt)
+  library(patchwork)
+})
+
+set.seed(9750)
+
+# Colours re-used in every figure (matching our presentation slides)
+GROUP_COLOURS <- c(Team = "#2F4B8A", Individual = "#D4892B")
+BASELINE <- 0.25   # Brier score of a coin-flip (50/50) forecast
+
+# Formatting helpers for inline numbers in the text
+pct    <- function(x, digits = 1) percent(x, accuracy = 10^-digits)
+num    <- function(x, digits = 3) formatC(x, format = "f", digits = digits)
+comma0 <- function(x) comma(x, accuracy = 1)
+
+theme_report <- function() {
+  theme_minimal(base_size = 12) +
+    theme(
+      plot.title = element_text(face = "bold"),
+      plot.title.position = "plot",
+      plot.caption = element_text(colour = "grey40", size = 9),
+      panel.grid.minor = element_blank(),
+      legend.position = "top"
+    )
+}
+```
+
+# Introduction
+
+Our team's overarching question (OQ) asks **when sports prediction markets are most reliable, and which game and market conditions explain differences in their accuracy.** Kalshi, a regulated exchange, lets traders buy contracts that pay \$1 if a team or player wins. Because the price of a contract is set by trading between participants, a price of \$0.70 can be read as the crowd's estimate of a 70% chance of winning. If those estimates are reliable, prediction markets are a useful forecasting tool for fans, analysts and the media; if they are reliable only under some conditions, it matters to know which.
+
+My teammates each examined one condition: Shane compared accuracy **across four sports**, Kimberly looked at **prediction timing**, and Lydia compared **favorites with underdogs**. My specific question (SQ2) asks whether a broader *game characteristic* explains the sport-to-sport differences that Shane found:
+
+> **SQ2: Does prediction accuracy differ between team sports (NBA, NFL) and individual sports (tennis, UFC)?**
+
+There are reasonable arguments in both directions. An individual sport might be *harder* to forecast because one athlete's injury, nerves or bad day decides the whole result, with no teammates to absorb the shock. It might also be *easier*, because a market only has to assess one person's form instead of the interaction of dozens of players, coaching decisions and in-game substitutions. If the team/individual distinction explains accuracy, it would be a simple rule of thumb for when to trust a market. If it does not, the reasons for Shane's sport differences must lie in more specific features of each sport.
+
+# Data Acquisition
+
+```{r}
+#| label: acquire
+#| code-summary: "Download the team's shared dataset from GitHub"
+
+# The team's shared dataset is built by Shane Viola's acquisition code
+# (Kalshi Trade API + ESPN scoreboard API), published in his repository:
+#   team_data/SQ_Team_Run.R      price download for all specific questions
+#   individual_report.qmd        event download, ESPN matching and verification
+# https://github.com/ShaneJasonViola/STA9750-2026-FALL/tree/main/team_data
+REPO_URL <- "https://raw.githubusercontent.com/ShaneJasonViola/STA9750-2026-FALL/main/"
+DATA_DIR <- file.path("data", "beat_the_odds")
+dir.create(DATA_DIR, recursive = TRUE, showWarnings = FALSE)
+
+# Download a file once; later renders reuse the local copy
+get_team_file <- function(repo_path) {
+  local_path <- file.path(DATA_DIR, basename(repo_path))
+  if (!file.exists(local_path)) {
+    download.file(paste0(REPO_URL, repo_path), local_path, mode = "wb", quiet = TRUE)
+  }
+  read_csv(local_path, show_col_types = FALSE, guess_max = 30000, na = c("", "NA"))
+}
+
+# One row per contract (two per event) with the forecast prices for every SQ
+team_analysis <- get_team_file("team_data/team_analysis.csv")
+# Every Kalshi event, including those that could not be verified against ESPN
+joined_events <- get_team_file("data/sq1/full_analysis/2026-12-10/complete_joined_events.csv")
+```
+
+The data come from two public APIs. The **Kalshi Trade API** supplies every *settled* head-to-head market in five series: NBA games (`KXNBAGAME`), NFL games (`KXNFLGAME`), ATP and WTA singles matches (`KXATPMATCH`, `KXWTAMATCH`) and UFC fights (`KXUFCFIGHT`). Each game is an *event* containing one contract per competitor, with the final result and a minute-by-minute price history. Kalshi does not record when a game actually starts, so official start times, and an independent record of the winner, come from **ESPN's public scoreboard API**.
+
+Because SQ2 compares groups of the sports that Shane analyses in SQ1, the two analyses must use **exactly the same events**; otherwise the team and individual averages would not be built from the sport-level numbers they summarise. Our team therefore agreed on one shared dataset. Shane's acquisition code, which grew out of the Kalshi and ESPN scripts Lydia first wrote for the group, downloads, matches and verifies the data and publishes the result on GitHub as `team_analysis.csv`, with one row per contract and the forecast prices needed by every specific question. The code above downloads it directly from the repository, so this report re-runs on any machine without manual steps. The API code itself is documented in Shane's repository and report, and I do not duplicate it here.
+
+The dataset covers games from `r format(min(as.Date(team_analysis$event_day)), "%B %Y")` to `r format(max(as.Date(team_analysis$event_day)), "%B %Y")`. For each event, the forecast is the **last traded price between 60 and 120 minutes before the official start**, read from one-minute price candles. Only one of the two contracts is scored per event (the first by ticker, so the choice does not depend on who won). Because the two contracts are complementary, the Brier score is the same whichever side is used.
+
+# Data Cleaning and Quality Control
+
+```{r}
+#| label: prepare
+#| code-summary: "Build the event-level analysis table"
+
+# SQ1 and SQ2 use one forecast per event: the rows flagged sq1_included
+events <- team_analysis |>
+  filter(sq1_included) |>
+  mutate(
+    league = if_else(sport == "Tennis", paste0("Tennis (", tour, ")"), sport),
+    group  = if_else(sport %in% c("NBA", "NFL"), "Team", "Individual"),
+    group  = factor(group, levels = c("Team", "Individual")),
+    sport  = factor(sport, levels = c("NBA", "NFL", "Tennis", "UFC")),
+    # implied probability of whichever competitor the market favoured
+    fav_prob = pmax(probability, 1 - probability),
+    # liquidity proxy: minutes with a traded price in the hour-long window
+    trade_minutes = valid_closes,
+    # matchup tiers by the favorite's price (the same tiers Lydia used in SQ4)
+    matchup = case_when(
+      fav_prob < 0.60  ~ "Competitive (50-60%)",
+      fav_prob <= 0.75 ~ "Moderate (60-75%)",
+      TRUE             ~ "Uneven (over 75%)"
+    ),
+    matchup = factor(matchup, levels = c("Competitive (50-60%)", "Moderate (60-75%)", "Uneven (over 75%)"))
+  )
+
+# Quality checks on the scored events (all should be TRUE)
+quality_checks <- tibble(
+  check = c(
+    "One row per event",
+    "Forecast taken 60 to 120 minutes before start",
+    "Probabilities strictly between 0 and 1",
+    "Kalshi result agrees with ESPN-verified outcome",
+    "Stored Brier score equals (probability - outcome)^2"
+  ),
+  passed = c(
+    n_distinct(events$event_ticker) == nrow(events),
+    all(between(events$minutes_before, 60, 120)),
+    all(events$probability > 0 & events$probability < 1),
+    all(events$outcome == as.integer(events$kalshi_result == "yes")),
+    isTRUE(all.equal(events$brier, (events$probability - events$outcome)^2, tolerance = 1e-6))
+  )
+)
+
+# The two contracts of an event are priced separately; their prices should
+# add up to about $1 if the market treats them as one coherent probability
+price_sums <- events$probability + events$opponent_price_1h
+price_sums <- price_sums[!is.na(price_sums)]
+```
+
+The team's pipeline links each Kalshi event to its ESPN game by date and competitor names, and only keeps events with two distinct competitors, one `yes` and one `no` settlement, and a decisive result on ESPN. Before analysing anything, I re-checked the delivered data independently. The five checks in @tbl-checks `r if (all(quality_checks$passed)) "all pass" else "do not all pass, and the failures are discussed below"`. In particular, every forecast is taken **before** the event starts, so no in-game information leaks into it, and the market's settlement agrees with the winner recorded by ESPN. A further check uses the opposite contract: the two sides of an event trade separately, but because exactly one competitor wins, their prices should add up to about \$1. For the `r comma0(length(price_sums))` events where both sides traded in the window, the median sum is \$`r num(median(price_sums), 2)`, and `r pct(mean(abs(price_sums - 1) <= 0.05))` are within five cents of \$1, so the prices behave like coherent probabilities.
+
+```{r}
+#| label: tbl-checks
+#| tbl-cap: "Independent quality checks on the shared dataset"
+
+quality_checks |>
+  mutate(passed = if_else(passed, "✔ Passed", "✘ Failed")) |>
+  gt() |>
+  cols_label(check = "Check", passed = "Result")
+```
+
+```{r}
+#| label: tbl-coverage
+#| tbl-cap: "Data coverage: from Kalshi events to scored forecasts"
+
+coverage <- joined_events |>
+  mutate(league = if_else(sport == "Tennis", paste0("Tennis (", tour, ")"), sport)) |>
+  group_by(league) |>
+  summarise(
+    kalshi_events = n_distinct(event_ticker),
+    unmatched = sum(reason == "unmatched pair"),
+    other_excluded = sum(!reason %in% c("unmatched pair", "ready for price")),
+    verified = sum(reason == "ready for price"),
+    .groups = "drop"
+  ) |>
+  left_join(count(events, league, name = "scored"), by = "league") |>
+  mutate(
+    scored = replace_na(scored, 0L),
+    match_rate = verified / kalshi_events,
+    retained = scored / kalshi_events
+  )
+
+coverage |>
+  select(league, kalshi_events, unmatched, other_excluded, verified, match_rate, scored, retained) |>
+  gt(rowname_col = "league") |>
+  cols_label(
+    kalshi_events = "Kalshi events", unmatched = "No ESPN match",
+    other_excluded = "Other exclusions", verified = "Verified",
+    match_rate = "Verified rate", scored = "With forecast", retained = "Share analysed"
+  ) |>
+  fmt_integer(c(kalshi_events, unmatched, other_excluded, verified, scored)) |>
+  fmt_percent(c(match_rate, retained), decimals = 1) |>
+  data_color(columns = retained, palette = c("#F6E3C7", "#2F4B8A"), domain = c(0, 1)) |>
+  tab_source_note("Other exclusions: unfinished or non-standard events, ambiguous or duplicated ESPN matches, settlement disagreements.")
+```
+
+@tbl-coverage traces each league through the pipeline. Overall, `r pct(sum(coverage$verified) / sum(coverage$kalshi_events))` of Kalshi events were verified against ESPN and `r pct(sum(coverage$scored) / sum(coverage$kalshi_events))` end up with a usable forecast. Losses are concentrated in tennis, where `r comma0(sum(coverage$unmatched[str_detect(coverage$league, "Tennis")]))` events could not be matched to ESPN; as our group found in earlier checks, these are mainly cancelled matches, walkovers and lower-tier matches that ESPN's scoreboard does not list. A further `r comma0(sum(coverage$verified) - nrow(events))` verified events are dropped because no trade occurred in the forecast window. This matters for interpretation: the analysed tennis sample leans toward better-known players and busier markets.
+
+One known limitation affects UFC: ESPN reports a single start time for the whole fight card, so the cutoff refers to the start of the card. Main-event fights begin a few hours later, so their forecasts are made earlier than intended, which may make UFC look slightly *less* accurate than it really is.
+
+# Exploratory Data Analysis
+
+```{r}
+#| label: sport-summary
+#| code-summary: "Summary statistics and bootstrap confidence intervals by sport"
+
+bootstrap_mean_ci <- function(x, reps = 2000) {
+  boot <- replicate(reps, mean(sample(x, replace = TRUE)))
+  quantile(boot, c(0.025, 0.975), names = FALSE)
+}
+
+skill <- function(brier) 1 - brier / BASELINE  # % improvement over 50/50
+
+sport_summary <- events |>
+  group_by(group, sport) |>
+  summarise(
+    events = n(),
+    ci = list(bootstrap_mean_ci(brier)),
+    brier = mean(brier),
+    median_fav = median(fav_prob),
+    share_lopsided = mean(fav_prob > 0.75),
+    median_trade_minutes = median(trade_minutes),
+    .groups = "drop"
+  ) |>
+  mutate(
+    skill = skill(brier),
+    skill_low = skill(map_dbl(ci, 2)),
+    skill_high = skill(map_dbl(ci, 1))
+  )
+
+group_summary <- events |>
+  group_by(group) |>
+  summarise(
+    events = n(),
+    ci = list(bootstrap_mean_ci(brier)),
+    brier = mean(brier),
+    .groups = "drop"
+  ) |>
+  mutate(
+    skill = skill(brier),
+    skill_low = skill(map_dbl(ci, 2)),
+    skill_high = skill(map_dbl(ci, 1))
+  )
+
+# Tier-adjusted accuracy: each sport's mean Brier if it had the pooled mix
+# of close, moderate and lopsided matchups (direct standardization)
+tier_weights <- prop.table(table(events$matchup))
+sport_adjusted <- events |>
+  group_by(sport, matchup) |>
+  summarise(mean_brier = mean(brier), .groups = "drop") |>
+  mutate(weight = as.numeric(tier_weights[as.character(matchup)])) |>
+  group_by(sport) |>
+  summarise(adj_skill = skill(sum(mean_brier * weight)), .groups = "drop")
+sport_summary <- left_join(sport_summary, sport_adjusted, by = "sport")
+
+# Share of each group's events that come from one sport
+group_share <- function(s) {
+  g <- unique(sport_summary$group[sport_summary$sport == s])
+  get_sport(s, "events") / sum(sport_summary$events[sport_summary$group == g])
+}
+
+get_sport <- function(s, col) sport_summary[[col]][sport_summary$sport == s]
+get_group <- function(g, col) group_summary[[col]][group_summary$group == g]
+share_lopsided_group <- function(g) mean(events$fav_prob[events$group == g] > 0.75)
+```
+
+The final dataset contains `r comma0(nrow(events))` events: `r comma0(get_group("Team", "events"))` team-sport games and `r comma0(get_group("Individual", "events"))` individual-sport matches and fights. The sports are far from equally represented. Tennis contributes `r comma0(get_sport("Tennis", "events"))` matches because the ATP and WTA tours play almost every day, while the NFL contributes only `r comma0(get_sport("NFL", "events"))` games. This imbalance matters for SQ2, because a group average is pulled toward whichever sport has the most events. Tennis makes up `r pct(group_share("Tennis"), 0)` of all individual-sport events, and the NBA `r pct(group_share("NBA"), 0)` of all team-sport events. In practice, a pooled "team vs. individual" comparison is therefore close to a comparison of **the NBA with tennis**, a point the analysis below returns to.
+
+The first thing to understand before comparing accuracy is that **the Brier score depends on how lopsided the matchups are**. A market facing an evenly matched game can be perfectly calibrated and still score close to 0.25, because a 50/50 forecast cannot be confident. A market facing a heavy favorite can score much better simply because the outcome is easier to call. @fig-lopsided shows how strongly the price of the favorite differs across sports.
+
+```{r}
+#| label: fig-lopsided
+#| fig-cap: "How lopsided are the matchups? Distribution of the favorite's implied win probability one hour before start"
+#| fig-height: 5.5
+
+events |>
+  ggplot(aes(x = fav_prob, fill = group)) +
+  geom_histogram(binwidth = 0.025, boundary = 0.5, colour = "white", linewidth = 0.2) +
+  geom_vline(
+    data = sport_summary, aes(xintercept = median_fav),
+    linetype = "dashed", colour = "grey20"
+  ) +
+  facet_wrap(~sport, ncol = 1, scales = "free_y", strip.position = "left") +
+  scale_x_continuous(labels = label_percent(), breaks = seq(0.5, 1, 0.1)) +
+  coord_cartesian(xlim = c(0.5, 1)) +
+  scale_fill_manual(values = GROUP_COLOURS, name = NULL) +
+  labs(
+    title = "How lopsided are the matchups in each sport?",
+    x = "Market-implied probability that the favorite wins (dashed line = median)",
+    y = NULL,
+    caption = "Source: Kalshi Trade API; start times from ESPN."
+  ) +
+  theme_report() +
+  theme(axis.text.y = element_blank(), strip.text.y.left = element_text(angle = 0, face = "bold"))
+```
+
+A lopsided ("uneven") matchup, with the favorite priced above 75%, occurs in `r pct(get_sport("NBA", "share_lopsided"))` of NBA games, `r pct(get_sport("Tennis", "share_lopsided"))` of tennis matches, `r pct(get_sport("UFC", "share_lopsided"))` of UFC fights and only `r pct(get_sport("NFL", "share_lopsided"))` of NFL games. The NFL result fits how the league is designed: the salary cap and the draft are meant to keep teams evenly matched. Prediction accuracy therefore partly reflects *what the market is asked to predict*, not only *how well it predicts*. For SQ2, however, the important observation is that the differences cancel out at the group level: lopsided matchups make up `r pct(share_lopsided_group("Team"))` of team-sport events and `r pct(share_lopsided_group("Individual"))` of individual-sport events. The two groups face almost the same mix of easy and hard forecasts.
+
+Liquidity also differs. As a proxy, I count how many minutes of the hour-long forecast window contain at least one trade. The median NBA event traded in `r comma0(get_sport("NBA", "median_trade_minutes"))` of those minutes and the median NFL event in `r comma0(get_sport("NFL", "median_trade_minutes"))`, against `r comma0(get_sport("Tennis", "median_trade_minutes"))` in tennis and `r comma0(get_sport("UFC", "median_trade_minutes"))` in UFC (@tbl-sport).
+
+```{r}
+#| label: tbl-sport
+#| tbl-cap: "Forecast accuracy and market characteristics by sport"
+
+sport_summary |>
+  select(group, sport, events, brier, skill, skill_low, skill_high, adj_skill, median_fav, median_trade_minutes) |>
+  gt(groupname_col = "group", rowname_col = "sport") |>
+  cols_merge(columns = c(skill_low, skill_high), pattern = "{1} to {2}") |>
+  cols_label(
+    events = "Events", brier = "Mean Brier",
+    skill = "Improvement vs. 50/50", skill_low = "95% bootstrap CI",
+    adj_skill = "Tier-adjusted improvement",
+    median_fav = "Median favorite price", median_trade_minutes = "Median minutes with a trade"
+  ) |>
+  fmt_integer(c(events, median_trade_minutes)) |>
+  fmt_number(brier, decimals = 4) |>
+  fmt_percent(c(skill, skill_low, skill_high, adj_skill, median_fav), decimals = 1) |>
+  tab_style(style = cell_text(weight = "bold"), locations = cells_row_groups()) |>
+  tab_source_note("Lower Brier = more accurate. CI from 2,000 bootstrap resamples of events. Tier-adjusted: as if every sport had the same mix of close, moderate and lopsided matchups. Minutes with a trade: out of the hour-long forecast window.")
+```
+
+# Analysis
+
+## Team vs. individual: the headline comparison
+
+```{r}
+#| label: permutation
+#| code-summary: "Permutation test for the team vs. individual difference"
+
+# Difference in mean Brier (group A minus group B), with a permutation null
+# built by shuffling the group labels across events.
+permutation_test <- function(y, in_a, reps = 10000) {
+  n <- length(y); n_a <- sum(in_a); total <- sum(y)
+  diff_of <- function(idx) {
+    sum_a <- sum(y[idx])
+    sum_a / n_a - (total - sum_a) / (n - n_a)
+  }
+  observed <- diff_of(which(in_a))
+  null <- replicate(reps, diff_of(sample.int(n, n_a)))
+  list(observed = observed, null = null, p_value = mean(abs(null) >= abs(observed)))
+}
+
+team_test <- permutation_test(events$brier, events$group == "Team")
+
+brier_gap  <- team_test$observed                                    # team minus individual
+skill_gap  <- get_group("Team", "skill") - get_group("Individual", "skill")
+better_group <- if (brier_gap > 0) "individual" else "team"
+worse_group  <- if (brier_gap > 0) "team" else "individual"
+is_significant <- team_test$p_value < 0.05
+```
+
+Grouping the four sports, team sports achieved a mean Brier score of `r num(get_group("Team", "brier"), 4)`, a `r pct(get_group("Team", "skill"))` improvement over a coin flip (95% CI: `r pct(get_group("Team", "skill_low"))` to `r pct(get_group("Team", "skill_high"))`). Individual sports scored `r num(get_group("Individual", "brier"), 4)`, a `r pct(get_group("Individual", "skill"))` improvement (95% CI: `r pct(get_group("Individual", "skill_low"))` to `r pct(get_group("Individual", "skill_high"))`). The `r better_group` group comes out ahead by `r pct(abs(skill_gap))`.
+
+To check whether a gap of this size could arise by chance, I ran a **permutation test**. If the team/individual label had nothing to do with accuracy, shuffling the labels randomly across the `r comma0(nrow(events))` events should produce gaps as large as the real one fairly often. @fig-permutation shows the gaps from 10,000 such shuffles. The observed gap is `r if (is_significant) "outside the range that chance typically produces" else "well within the range that chance produces"` (p = `r format.pval(team_test$p_value, digits = 2, eps = 1e-4)`), so the difference is `r if (is_significant) "statistically significant" else "not statistically significant"`.
+
+```{r}
+#| label: fig-permutation
+#| fig-cap: "Permutation test: gaps in mean Brier score produced by random relabelling vs. the observed team-individual gap"
+#| fig-height: 4
+
+tibble(null = team_test$null) |>
+  ggplot(aes(null)) +
+  geom_histogram(bins = 60, fill = "grey75", colour = "white") +
+  geom_vline(xintercept = team_test$observed, colour = GROUP_COLOURS[["Individual"]], linewidth = 1.2) +
+  annotate(
+    "label", x = team_test$observed, y = Inf, vjust = 1.3,
+    hjust = if (team_test$observed > 0) 1.05 else -0.05,
+    label = paste0("Observed gap\np = ", format.pval(team_test$p_value, digits = 2, eps = 1e-4)),
+    size = 3.5
+  ) +
+  scale_x_continuous(labels = label_number(accuracy = 0.001)) +
+  labs(
+    title = "Is the team-individual gap larger than chance?",
+    x = "Mean Brier (team) - mean Brier (individual)", y = "Random relabellings",
+    caption = "10,000 permutations of the team/individual label across events."
+  ) +
+  theme_report()
+```
+
+A p-value alone does not settle the question. Even a significant gap would not show that *being an individual sport* is the cause, because the two groups also differ in other ways, above all in which sports dominate them. The next two analyses test whether the team/individual grouping captures something real.
+
+## Is team vs. individual the most natural way to split the sports?
+
+```{r}
+#| label: splits
+#| code-summary: "Compare all three ways of splitting four sports into two pairs"
+
+splits <- tribble(
+  ~split,                                         ~group_a,
+  "Team (NBA + NFL) vs. Individual (Tennis + UFC)", c("NBA", "NFL"),
+  "NBA + Tennis vs. NFL + UFC",                   c("NBA", "Tennis"),
+  "NBA + UFC vs. NFL + Tennis",                   c("NBA", "UFC")
+) |>
+  mutate(
+    test = map(group_a, \(a) permutation_test(events$brier, events$sport %in% a, reps = 5000)),
+    brier_gap = map_dbl(test, "observed"),
+    abs_skill_gap = abs(brier_gap) / BASELINE,
+    p_value = map_dbl(test, "p_value")
+  )
+
+largest_split <- splits$split[which.max(splits$abs_skill_gap)]
+team_split_rank <- rank(-splits$abs_skill_gap, ties.method = "min")[1]
+
+within_team_gap  <- abs(get_sport("NBA", "skill") - get_sport("NFL", "skill"))
+within_indiv_gap <- abs(get_sport("Tennis", "skill") - get_sport("UFC", "skill"))
+within_exceeds_between <- min(within_team_gap, within_indiv_gap) > abs(skill_gap)
+```
+
+With four sports there are only three ways to divide them into two pairs, and team versus individual is just one of them. If the team/individual distinction were what drives accuracy, it should produce the largest gap of the three. @fig-sport shows the sport-level results with bootstrap confidence intervals, and @tbl-splits compares the three splits.
+
+```{r}
+#| label: fig-sport
+#| fig-cap: "Improvement over a 50/50 forecast by sport, with 95% bootstrap confidence intervals. Dashed lines show each group's average."
+#| fig-height: 4.2
+
+sport_summary |>
+  ggplot(aes(x = skill, y = fct_rev(sport), colour = group)) +
+  geom_vline(
+    data = group_summary, aes(xintercept = skill, colour = group),
+    linetype = "dashed", linewidth = 0.6
+  ) +
+  geom_errorbar(aes(xmin = skill_low, xmax = skill_high), width = 0.15, linewidth = 0.8, orientation = "y") +
+  geom_point(size = 3.5) +
+  geom_text(aes(label = pct(skill)), vjust = -1.1, size = 3.6, show.legend = FALSE) +
+  scale_x_continuous(labels = label_percent(), expand = expansion(mult = 0.15)) +
+  scale_colour_manual(values = GROUP_COLOURS, name = NULL) +
+  labs(
+    title = "Improvement over a coin flip, by sport and group",
+    x = "Brier-score improvement over a 50/50 forecast", y = NULL,
+    caption = "Source: Kalshi Trade API; forecasts one hour before ESPN start time."
+  ) +
+  theme_report()
+```
+
+```{r}
+#| label: tbl-splits
+#| tbl-cap: "Accuracy gap for every way of splitting the four sports into two pairs"
+
+splits |>
+  select(split, abs_skill_gap, p_value) |>
+  arrange(desc(abs_skill_gap)) |>
+  gt(rowname_col = "split") |>
+  cols_label(abs_skill_gap = "Gap in improvement vs. 50/50", p_value = "Permutation p-value") |>
+  fmt_percent(abs_skill_gap, decimals = 1) |>
+  fmt(p_value, fns = \(p) format.pval(p, digits = 2, eps = 1e-4)) |>
+  tab_style(
+    style = cell_fill(color = "#F6E3C7"),
+    locations = cells_body(rows = str_detect(split, "^Team"))
+  )
+```
+
+The team/individual split ranks `r c("first", "second", "third")[team_split_rank]` of the three. `r if (team_split_rank == 1) "It produces the largest gap, which is what we would expect if the distinction mattered." else paste0("The largest gap comes from **", largest_split, "** (", pct(max(splits$abs_skill_gap)), ", p = ", format.pval(splits$p_value[which.max(splits$abs_skill_gap)], digits = 2, eps = 1e-4), "), a pairing with no conceptual meaning. The team/individual label does not stand out among arbitrary ways of grouping the sports.")` Within the team group, the NBA (`r pct(get_sport("NBA", "skill"))`) and NFL (`r pct(get_sport("NFL", "skill"))`) differ by `r pct(within_team_gap)`. Within the individual group, tennis (`r pct(get_sport("Tennis", "skill"))`) and UFC (`r pct(get_sport("UFC", "skill"))`) differ by `r pct(within_indiv_gap)`. `r if (within_exceeds_between) paste0("Both within-group gaps are larger than the ", pct(abs(skill_gap)), " gap between the groups, so knowing which sport is being played tells us more about forecast accuracy than knowing whether it is a team or an individual sport.") else paste0("The larger of the two within-group gaps (", pct(max(within_team_gap, within_indiv_gap)), ") is ", if (max(within_team_gap, within_indiv_gap) > abs(skill_gap)) "still larger than" else "smaller than", " the ", pct(abs(skill_gap)), " gap between the groups.")` The pooled group averages hide this because they are dominated by the largest sport in each group: the team average sits close to the NBA and the individual average close to tennis.
+
+## Holding matchup difficulty constant
+
+```{r}
+#| label: standardise
+#| code-summary: "Adjust for matchup lopsidedness by direct standardization"
+
+# Mean Brier of each group if both had the same (pooled) mix of matchup types
+adjusted_gap <- function(brier, group, matchup) {
+  pooled_weights <- prop.table(table(matchup))
+  cell_means <- tapply(brier, list(group, matchup), mean)
+  adjusted <- as.numeric(cell_means %*% as.numeric(pooled_weights))
+  names(adjusted) <- rownames(cell_means)
+  adjusted[["Team"]] - adjusted[["Individual"]]
+}
+
+raw_gap_value <- team_test$observed                     # unadjusted, team minus individual
+adj_gap_value <- adjusted_gap(events$brier, events$group, events$matchup)
+
+# Bootstrap, resampling events within each group
+team_idx <- which(events$group == "Team")
+indiv_idx <- which(events$group == "Individual")
+adj_boot <- replicate(2000, {
+  idx <- c(sample(team_idx, replace = TRUE), sample(indiv_idx, replace = TRUE))
+  adjusted_gap(events$brier[idx], events$group[idx], events$matchup[idx])
+})
+adj_ci <- quantile(adj_boot, c(0.025, 0.975), names = FALSE)
+adj_includes_zero <- adj_ci[1] <= 0 && adj_ci[2] >= 0
+
+matchup_summary <- events |>
+  group_by(group, matchup) |>
+  summarise(
+    n = n(), mean_brier = mean(brier),
+    se = sd(brier) / sqrt(n()), .groups = "drop"
+  ) |>
+  group_by(group) |>
+  mutate(share = n / sum(n)) |>
+  ungroup()
+
+share_lopsided <- function(g) {
+  matchup_summary$share[matchup_summary$group == g & matchup_summary$matchup == "Uneven (over 75%)"]
+}
+
+# How far apart are the groups inside each tier?
+tier_gaps <- matchup_summary |>
+  select(group, matchup, mean_brier) |>
+  pivot_wider(names_from = group, values_from = mean_brier) |>
+  mutate(gap = Team - Individual)
+
+# Share of the raw gap that disappears once matchup mix is held constant
+gap_reduction <- 1 - abs(adj_gap_value) / abs(raw_gap_value)
+explained_by_mix <- case_when(
+  gap_reduction >= 0.5  ~ "largely",
+  gap_reduction >= 0.15 ~ "partly",
+  TRUE                  ~ "not"
+)
+```
+
+A natural objection is that a group might look more accurate simply because it faces easier forecasts. The EDA showed that the two groups have almost the same share of lopsided matchups, but the overall share could still hide differences in how well markets read *comparable* matchups. To separate *what is being predicted* from *how well it is predicted*, I compared the groups **within** each of the three matchup tiers (the same tiers Lydia used in SQ4). I then used **direct standardization** to compute each group's average Brier score as if both had the same mix of close, moderate and lopsided matchups. A bootstrap that resamples events within each group gives the uncertainty of the adjusted gap.
+
+```{r}
+#| label: fig-matchup
+#| fig-cap: "Mean Brier score by matchup tier (left) and the mix of matchup tiers in each group (right). Error bars: ±1.96 standard errors."
+#| fig-height: 4.6
+
+p_left <- matchup_summary |>
+  ggplot(aes(factor(str_wrap(matchup, 10), levels = str_wrap(levels(matchup), 10)), mean_brier, colour = group, group = group)) +
+  geom_hline(yintercept = BASELINE, linetype = "dotted", colour = "grey50") +
+  annotate("text", x = Inf, y = BASELINE, label = "50/50 forecast", vjust = -0.5, hjust = 1.05, size = 3, colour = "grey40") +
+  geom_line(position = position_dodge(width = 0.3), linewidth = 0.7) +
+  geom_pointrange(
+    aes(ymin = mean_brier - 1.96 * se, ymax = mean_brier + 1.96 * se),
+    position = position_dodge(width = 0.3)
+  ) +
+  scale_colour_manual(values = GROUP_COLOURS, name = NULL) +
+  labs(x = NULL, y = "Mean Brier score (lower = better)") +
+  theme_report()
+
+p_right <- matchup_summary |>
+  ggplot(aes(x = group, y = share, fill = fct_rev(matchup))) +
+  geom_col(width = 0.6) +
+  geom_text(aes(label = pct(share, 0)), position = position_stack(vjust = 0.5), colour = "white", size = 3.4) +
+  scale_fill_manual(values = c("#1B2A4A", "#6C7FA8", "#C9D1E3"), name = NULL) +
+  scale_y_continuous(labels = label_percent()) +
+  labs(x = NULL, y = "Share of events") +
+  theme_report() +
+  theme(legend.position = "right")
+
+(p_left | p_right) +
+  plot_layout(widths = c(1.6, 1)) +
+  plot_annotation(
+    title = "Accuracy by matchup tier, and the mix of matchups in each group",
+    caption = "Matchup tier based on the favorite's price one hour before the start.",
+    theme = theme_report()
+  )
+```
+
+In @fig-matchup, the two groups are almost indistinguishable in close matchups (gap of `r num(abs(tier_gaps$gap[1]), 4)` Brier points). The difference grows with the size of the favorite's edge and is largest in **`r str_to_lower(as.character(tier_gaps$matchup[which.max(abs(tier_gaps$gap))]))`** matchups (`r num(max(abs(tier_gaps$gap)), 4)`), where individual-sport markets are `r if (tier_gaps$gap[which.max(abs(tier_gaps$gap))] > 0) "more" else "less"` accurate. As the right-hand panel shows, the two groups have nearly the same mix of tiers, so adjusting for it changes little. Before adjustment, the Brier gap (team minus individual) is `r num(raw_gap_value, 4)`. After standardization, it is `r num(adj_gap_value, 4)` (95% bootstrap CI: `r num(adj_ci[1], 4)` to `r num(adj_ci[2], 4)`). `r if (adj_includes_zero) "Because the interval includes zero, there is no clear evidence that markets forecast individual and team sports differently once matchup difficulty is held constant; any remaining edge for individual sports is small and comes mostly from tennis in uneven matchups." else paste0("The interval only just excludes zero, so a small difference remains for comparable matchups. Since ", pct(group_share("Tennis"), 0), " of individual-sport events are tennis matches, this is best read as tennis markets being good at calling mismatches, not as a property of individual sports in general. UFC, the other individual sport, is ", if (get_sport("UFC", "adj_skill") <= get_sport("NBA", "adj_skill")) "no more accurate than" else "only slightly more accurate than", " the NBA after the same adjustment (", pct(get_sport("UFC", "adj_skill")), " vs. ", pct(get_sport("NBA", "adj_skill")), " improvement; @tbl-sport).")`
+
+# Discussion
+
+```{r}
+#| label: verdict
+#| code-summary: "Summarise the evidence across the three analyses"
+
+# The label "matters" only if every analysis points the same way
+team_label_matters <- is_significant && team_split_rank == 1 &&
+  !adj_includes_zero && explained_by_mix != "largely"
+
+skill_rank <- rank(-sport_summary$skill, ties.method = "min")
+most_liquid_row <- which.max(sport_summary$median_trade_minutes)
+most_liquid <- as.character(sport_summary$sport[most_liquid_row])
+most_liquid_rank <- skill_rank[most_liquid_row]
+ordinal <- c("first", "second", "third", "fourth")
+```
+
+Taken together, the three analyses lead to the following answer for SQ2: `r if (team_label_matters) "**the team/individual distinction is associated with a real, if modest, difference in prediction-market accuracy.**" else "**the team/individual distinction is not a useful explanation of prediction-market accuracy.**"` The raw comparison shows a gap of `r pct(abs(skill_gap))` in favour of `r better_group` sports, which is `r if (is_significant) "statistically significant" else "not statistically significant"` (p = `r format.pval(team_test$p_value, digits = 2, eps = 1e-4)`). Among the three ways of pairing the sports, the team/individual split ranks `r c("first", "second", "third")[team_split_rank]`, and the gaps within each group are `r if (within_exceeds_between) "larger" else "comparable in size to"` than the gap between them. `r if (adj_includes_zero) "Once matchup difficulty is held constant, the remaining difference is not statistically distinguishable from zero." else "The small difference that remains for comparable matchups comes almost entirely from tennis, which dominates the individual group."` In short, the group averages mostly repeat the comparison between the largest sport in each group.
+
+Which sport-specific factors matter instead? Three stand out:
+
+1. **Competitive structure.** Leagues designed for parity produce close contests in which even a well-calibrated market cannot be confident. The NFL has the fewest lopsided games and is the least accurate sport, and it remains last after the tier adjustment (`r pct(get_sport("NFL", "adj_skill"))` improvement), so its close games are not the whole story.
+2. **Scoring structure.** An NBA game has around 100 possessions per team, so the better team has many chances to show its advantage. A single touchdown can swing an NFL game, and one punch or submission can end a UFC fight at any moment. Outcomes that hinge on a few events are harder to predict, whatever the number of players.
+3. **Liquidity.** The most actively traded sport in the data, the `r most_liquid`, ranks `r ordinal[most_liquid_rank]` of four in accuracy, while tennis, whose median match traded in only `r comma0(get_sport("Tennis", "median_trade_minutes"))` of the 60 minutes in the forecast window, ranks `r ordinal[skill_rank[sport_summary$sport == "Tennis"]]`. `r if (most_liquid_rank == 1) "This is consistent with deeper markets producing better forecasts, although with four sports the evidence is limited." else "More trading activity therefore does not by itself produce better forecasts: the uncertainty built into a sport seems to matter more than how much the market trades."`
+
+These results link back to the overarching question. Shane showed that accuracy differs by sport; my results show that `r if (team_label_matters) "part of this difference lines up with the team/individual distinction." else "this difference does not reduce to \"team vs. individual\". The explanation has to be sought sport by sport, in features such as competitive balance and scoring structure, together with market conditions such as matchup balance, which Lydia's favorites-vs-underdogs analysis approaches from another angle."` For a fan or analyst, the practical message is that a market's track record should be judged against the difficulty of what it predicts: a large improvement over a coin flip in a sport full of mismatches is not necessarily more impressive than a smaller one in a sport of close contests.
+
+**Limitations.** First, with only four sports, "team" and "individual" are each represented by just two examples, so the comparison cannot fully separate the team/individual label from the particular sports chosen; adding hockey, baseball, soccer, golf or boxing would make the test far stronger. Second, the UFC cutoff is based on the start of the fight card rather than each fight. Third, the individual group is dominated by tennis, so its average says little about UFC. Fourth, events without a trade in the forecast window, or without an ESPN match, are excluded; these tend to be thinly traded, lower-profile matches, so the sample leans toward better-known competitors. Finally, the Brier score measures overall accuracy and does not separate *calibration* (whether 70% favorites win 70% of the time) from *resolution* (how far forecasts move away from 50%). A Murphy decomposition of the Brier score would show which of the two drives the sport differences, and is a natural next step.
+
+# Conclusion
+
+Prediction markets forecast both team and individual sports far better than a coin flip: `r pct(get_group("Team", "skill"))` vs. `r pct(get_group("Individual", "skill"))` improvement over a 50/50 forecast. `r if (team_label_matters) "The gap between the groups survives a permutation test, an adjustment for matchup difficulty, and a comparison with other ways of grouping the sports, so the distinction carries some information." else "However, the gap between the groups does not hold up as evidence that the team/individual distinction itself matters: it does not survive the full set of checks in this report, and the differences between individual sports are at least as important."` What makes a prediction market reliable is mainly the structure of each sport: how evenly matched its contests are, and how many scoring opportunities decide the outcome.
+
+# References
+
+- Cotti, C. (2026). *Prediction Markets vs. Sportsbooks: A Comparison of NFL Forecast Accuracy.*
+- Kagan, R., & Baiocchi, M. (2026). *Calibration in Prediction Markets: Theory and Evidence.*
+- Kain, K. J., & Logan, T. D. (2012). *Are Sports Betting Markets Prediction Markets? Evidence From a New Test.*
+- Kalshi. *Kalshi Trade API v2 documentation.* <https://docs.kalshi.com>
+- ESPN. *Public site API scoreboard endpoints* (basketball/nba, football/nfl, tennis/atp, tennis/wta, mma/ufc).
+- Viola, S. J. (2026). *How Does Prediction Accuracy Vary Across Sports?* STA 9750 individual report; source of the team's shared Kalshi–ESPN dataset and acquisition code. <https://shanejasonviola.github.io/STA9750-2026-FALL/individual_report.html>
+- Original Kalshi and ESPN collection scripts by Lydia Mei (team *Beat the Odds*).
