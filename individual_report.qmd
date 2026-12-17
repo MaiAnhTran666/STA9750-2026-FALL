@@ -360,7 +360,7 @@ is_significant <- team_test$p_value < 0.05
 
 Grouping the four sports, team sports achieved a mean Brier score of `r num(get_group("Team", "brier"), 4)`, a `r pct(get_group("Team", "skill"))` improvement over a coin flip (95% CI: `r pct(get_group("Team", "skill_low"))` to `r pct(get_group("Team", "skill_high"))`). Individual sports scored `r num(get_group("Individual", "brier"), 4)`, a `r pct(get_group("Individual", "skill"))` improvement (95% CI: `r pct(get_group("Individual", "skill_low"))` to `r pct(get_group("Individual", "skill_high"))`). The `r better_group` group comes out ahead by `r pct(abs(skill_gap))`.
 
-To check whether a gap of this size could arise by chance, I ran a **permutation test**. If the team/individual label had nothing to do with accuracy, shuffling the labels randomly across the `r comma0(nrow(events))` events should produce gaps as large as the real one fairly often. @fig-permutation shows the gaps from 10,000 such shuffles. The observed gap is `r if (is_significant) "outside the range that chance typically produces" else "well within the range that chance produces"` (p = `r format.pval(team_test$p_value, digits = 2, eps = 1e-4)`), so the difference is `r if (is_significant) "statistically significant" else "not statistically significant"`.
+To check whether a gap of this size could arise by chance, I ran a **permutation test**. If the team/individual label had nothing to do with accuracy, shuffling the labels randomly across the `r comma0(nrow(events))` events should produce gaps as large as the real one fairly often. @fig-permutation shows the gaps from 10,000 such shuffles. The observed gap is `r if (is_significant) "outside the range that chance typically produces" else "within the range that chance can produce"` (p = `r format.pval(team_test$p_value, digits = 2, eps = 1e-4)`), so the difference is `r if (is_significant) "statistically significant" else "not statistically significant"`.
 
 ```{r}
 #| label: fig-permutation
@@ -406,6 +406,11 @@ splits <- tribble(
     abs_skill_gap = abs(brier_gap) / BASELINE,
     p_value = map_dbl(test, "p_value")
   )
+
+# Use the same 10,000-permutation test as above for the team/individual row,
+# so the p-value in the table matches the one reported in the text
+splits$test[[1]] <- team_test
+splits$p_value[1] <- team_test$p_value
 
 largest_split <- splits$split[which.max(splits$abs_skill_gap)]
 team_split_rank <- rank(-splits$abs_skill_gap, ties.method = "min")[1]
